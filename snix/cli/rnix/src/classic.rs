@@ -114,8 +114,21 @@ pub fn run_nix_instantiate(args: &[String]) -> io::Result<()> {
     let targets = load_nix_inputs(&positionals, expr_mode)?;
 
     if parse_only {
-        for (code, _) in &targets {
-            let parsed = snix_eval::Evaluation::builder_pure().build().compile_only(code, None);
+        let rt = RnixRuntime::new(&opts)?;
+        for (code, path) in &targets {
+            let io: Box<dyn snix_eval::EvalIO> = Box::new(snix_glue::snix_io::SnixIO::new(
+                std::rc::Rc::clone(&rt.store_io) as std::rc::Rc<dyn snix_eval::EvalIO>,
+            ));
+            let mut eval_builder = snix_eval::Evaluation::builder(io)
+                .enable_import()
+                .mode(snix_eval::EvalMode::Lazy);
+            eval_builder =
+                snix_glue::builtins::add_derivation_builtins(eval_builder, std::rc::Rc::clone(&rt.store_io));
+            eval_builder =
+                snix_glue::builtins::add_fetcher_builtins(eval_builder, std::rc::Rc::clone(&rt.store_io));
+            eval_builder =
+                snix_glue::builtins::add_import_builtins(eval_builder, std::rc::Rc::clone(&rt.store_io));
+            let parsed = eval_builder.build().compile_only(code, path.clone());
             if !parsed.errors.is_empty() {
                 return Err(format_eval_errors(&parsed));
             }
