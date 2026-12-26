@@ -13,7 +13,7 @@ use nix_compat::nixbase32;
 use nix_compat::nixhash::CAHash;
 use nix_compat::store_path::StorePath;
 use parking_lot::Mutex;
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 
 pub const NIX_DB_SCHEMA_VERSION: u32 = 10;
 
@@ -93,21 +93,55 @@ pub struct NixDb {
 
 impl NixDb {
     /// Open or initialize `<db_dir>/db.sqlite` and `<db_dir>/schema`.
+    ///
+    /// When `<db_dir>` is read-only (for example when an unprivileged user on NixOS runs
+    /// `nix eval` or `nix-store -q`), falls back to read-only SQLite access on an existing
+    /// `db.sqlite` (using `?immutable=1` if the directory cannot hold WAL/SHM files) or an
+    /// in-memory SQLite database when no store database exists yet (e.g. inside a build sandbox).
     pub fn open(db_dir: &Path) -> io::Result<Self> {
-        std::fs::create_dir_all(db_dir)?;
         let db_path = db_dir.join("db.sqlite");
         let schema_file = db_dir.join("schema");
 
-        let conn = Connection::open(&db_path).map_err(sqlite_err)?;
-        conn.execute_batch(
-            "PRAGMA foreign_keys = ON; PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;",
-        )
-        .map_err(sqlite_err)?;
-        conn.execute_batch(SCHEMA_SQL).map_err(sqlite_err)?;
-
-        if !schema_file.exists() {
-            std::fs::write(&schema_file, format!("{NIX_DB_SCHEMA_VERSION}"))?;
+        if std::fs::create_dir_all(db_dir).is_ok()
+            && let Ok(conn) = Connection::open(&db_path)
+            && conn
+                .execute_batch(
+                    "PRAGMA foreign_keys = ON; PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;",
+                )
+                .is_ok()
+            && conn.execute_batch(SCHEMA_SQL).is_ok()
+        {
+            if !schema_file.exists() {
+                let _ = std::fs::write(&schema_file, format!("{NIX_DB_SCHEMA_VERSION}"));
+            }
+            return Ok(Self {
+                conn: Mutex::new(conn),
+            });
         }
+
+        if db_path.exists() {
+            let ro_flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+            if let Ok(conn) = Connection::open_with_flags(&db_path, ro_flags)
+                && conn.query_row("SELECT 1 FROM ValidPaths LIMIT 1", [], |_| Ok(())).optional().is_ok()
+            {
+                return Ok(Self {
+                    conn: Mutex::new(conn),
+                });
+            }
+            let uri = format!("file:{}?immutable=1", db_path.display());
+            if let Ok(conn) =
+                Connection::open_with_flags(&uri, ro_flags | OpenFlags::SQLITE_OPEN_URI)
+            {
+                return Ok(Self {
+                    conn: Mutex::new(conn),
+                });
+            }
+        }
+
+        let conn = Connection::open_in_memory().map_err(sqlite_err)?;
+        conn.execute_batch("PRAGMA foreign_keys = ON;")
+            .map_err(sqlite_err)?;
+        conn.execute_batch(SCHEMA_SQL).map_err(sqlite_err)?;
 
         Ok(Self {
             conn: Mutex::new(conn),

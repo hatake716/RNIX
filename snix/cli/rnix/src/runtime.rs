@@ -162,7 +162,12 @@ impl RnixRuntime {
             nar_calculation_service.clone(),
         )?);
 
-        let build_workdir = config.state_dir.join("rnix-builds");
+        let preferred_build_workdir = config.state_dir.join("rnix-builds");
+        let build_workdir = if std::fs::create_dir_all(&preferred_build_workdir).is_ok() {
+            preferred_build_workdir
+        } else {
+            std::env::temp_dir().join(format!("rnix-builds-{}", std::process::id()))
+        };
         let build_service: Arc<dyn BuildService> = tokio_rt.block_on(async {
             let svc = LocalBwrapBuildService::new(
                 build_workdir,

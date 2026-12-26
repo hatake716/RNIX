@@ -52,10 +52,21 @@ impl LocalNixStore {
         directory_service: Arc<dyn DirectoryService>,
         nar_calculation_service: Arc<dyn NarCalculationService>,
     ) -> io::Result<Self> {
-        std::fs::create_dir_all(&store_dir)?;
-        std::fs::create_dir_all(&state_dir)?;
-        std::fs::create_dir_all(state_dir.join("gcroots/auto"))?;
-        std::fs::create_dir_all(state_dir.join("profiles"))?;
+        for dir in [
+            store_dir.clone(),
+            state_dir.clone(),
+            state_dir.join("gcroots/auto"),
+            state_dir.join("profiles"),
+        ] {
+            if let Err(e) = std::fs::create_dir_all(&dir)
+                && !matches!(
+                    e.kind(),
+                    io::ErrorKind::PermissionDenied | io::ErrorKind::ReadOnlyFilesystem
+                )
+            {
+                return Err(e);
+            }
+        }
         let db = Arc::new(NixDb::open(&state_dir.join("db"))?);
 
         Ok(Self {
