@@ -1310,6 +1310,7 @@ fn cmd_flake(mut opts: CommonOpts, args: &[String]) -> io::Result<()> {
     let mut json_out = false;
     let mut no_build = false;
     let mut commit_lock_file = false;
+    let mut flake_flag: Option<String> = None;
     let mut positionals = Vec::new();
 
     let mut i = 0;
@@ -1322,9 +1323,22 @@ fn cmd_flake(mut opts: CommonOpts, args: &[String]) -> io::Result<()> {
             "--no-build" => no_build = true,
             "--commit-lock-file" => commit_lock_file = true,
             "--all-systems" => {}
-            other => positionals.push(other.to_string()),
+            "--flake" => {
+                i += 1;
+                flake_flag = rest.get(i).cloned();
+            }
+            other => {
+                if let Some(v) = other.strip_prefix("--flake=") {
+                    flake_flag = Some(v.to_string());
+                } else {
+                    positionals.push(other.to_string());
+                }
+            }
         }
         i += 1;
+    }
+    if let Some(f) = flake_flag {
+        positionals.insert(0, f);
     }
 
     match sub {
@@ -1672,10 +1686,69 @@ fn cmd_copy(mut opts: CommonOpts, args: &[String]) -> io::Result<()> {
     if let Some(dir) = to.strip_prefix("file://") {
         export_closure_to_binary_cache(&rt, Path::new(dir), &positionals)?;
         Ok(())
+    } else if to.starts_with("local?") || to.starts_with('/') {
+        let mut dest_cfg = rt.config.clone();
+        crate::runtime::apply_store_uri_to_config(&to, &mut dest_cfg);
+        let dest_store = rnix_local_store::LocalNixStore::open(
+            dest_cfg.store_dir,
+            dest_cfg.state_dir,
+            rt.local_store.blob_engine.clone(),
+            rt.local_store.directory_service.clone(),
+            rt.local_store.nar_calculation_service.clone(),
+        )?;
+        let roots: Vec<StorePath> = positionals
+            .iter()
+            .map(|p| rt.parse_store_path_arg(p))
+            .collect::<io::Result<_>>()?;
+        let closure = rt.local_store.db.query_requisites(&roots)?;
+        // Order closure topologically (references before referrers) for SQLite Refs FK integrity
+        let mut ordered = Vec::with_capacity(closure.len());
+        let mut visited = BTreeSet::new();
+        fn visit_closure(
+            sp: &StorePath,
+            db: &rnix_local_store::db::NixDb,
+            closure: &BTreeSet<StorePath>,
+            visited: &mut BTreeSet<StorePath>,
+            ordered: &mut Vec<StorePath>,
+        ) -> io::Result<()> {
+            if !visited.insert(sp.clone()) {
+                return Ok(());
+            }
+            if let Some(rec) = db.query_path_info(sp)? {
+                for r in &rec.references {
+                    if r != sp && closure.contains(r) {
+                        visit_closure(r, db, closure, visited, ordered)?;
+                    }
+                }
+            }
+            ordered.push(sp.clone());
+            Ok(())
+        }
+        for sp in &closure {
+            visit_closure(sp, &rt.local_store.db, &closure, &mut visited, &mut ordered)?;
+        }
+
+        use snix_store::pathinfoservice::PathInfoService;
+        rt.tokio_rt.block_on(async {
+            for sp in ordered {
+                if dest_store.has(*sp.digest()).await.unwrap_or(false) {
+                    continue;
+                }
+                if let Some(pi) = rt
+                    .local_store
+                    .get(*sp.digest())
+                    .await
+                    .map_err(io::Error::other)?
+                {
+                    dest_store.put(pi).await.map_err(io::Error::other)?;
+                }
+            }
+            Ok::<_, io::Error>(())
+        })
     } else {
         Err(io::Error::new(
             io::ErrorKind::Unsupported,
-            format!("nix copy --to '{to}' currently supports file:// binary caches"),
+            format!("nix copy --to '{to}' currently supports file:// binary caches and local?root=<dir> stores"),
         ))
     }
 }
@@ -2336,18 +2409,27 @@ pub fn run_nix_daemon(mut opts: CommonOpts, args: &[String]) -> io::Result<()> {
             }
         })
     } else {
-        let sock_path = socket_override
-            .unwrap_or_else(|| rt.local_store.state_dir().join("daemon-socket/socket"));
-        if let Some(parent) = sock_path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        if sock_path.exists() {
-            let _ = std::fs::remove_file(&sock_path);
-        }
-
         rt.tokio_rt.block_on(async move {
-            let listener = tokio::net::UnixListener::bind(&sock_path)?;
-            eprintln!("rnix-daemon listening on {}", sock_path.display());
+            let listener = if socket_override.is_none()
+                && let Some(std_listener) = try_systemd_listen_socket()?
+            {
+                eprintln!("rnix-daemon inherited systemd socket-activated listener (fd 3)");
+                tokio::net::UnixListener::from_std(std_listener)?
+            } else {
+                let sock_path = socket_override
+                    .unwrap_or_else(|| rt.local_store.state_dir().join("daemon-socket/socket"));
+                if let Some(parent) = sock_path.parent() {
+                    std::fs::create_dir_all(parent)?;
+                }
+                if sock_path.exists() {
+                    let _ = std::fs::remove_file(&sock_path);
+                }
+                let l = tokio::net::UnixListener::bind(&sock_path)?;
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(&sock_path, std::fs::Permissions::from_mode(0o666));
+                eprintln!("rnix-daemon listening on {}", sock_path.display());
+                l
+            };
             loop {
                 let (stream, _) = listener.accept().await?;
                 let io_clone = daemon_io.clone();
@@ -2366,6 +2448,25 @@ pub fn run_nix_daemon(mut opts: CommonOpts, args: &[String]) -> io::Result<()> {
             }
         })
     }
+}
+
+/// Check for systemd socket activation (`LISTEN_PID` + `LISTEN_FDS` >= 1, fd 3).
+fn try_systemd_listen_socket() -> io::Result<Option<std::os::unix::net::UnixListener>> {
+    let listen_pid = std::env::var("LISTEN_PID")
+        .ok()
+        .and_then(|s| s.parse::<u32>().ok());
+    let listen_fds = std::env::var("LISTEN_FDS")
+        .ok()
+        .and_then(|s| s.parse::<usize>().ok());
+    if listen_pid == Some(std::process::id()) && listen_fds.unwrap_or(0) >= 1 {
+        use std::os::fd::FromRawFd;
+        // Safety: systemd passes SD_LISTEN_FDS_START (fd 3) as an open listening Unix socket
+        // when LISTEN_PID matches our PID and LISTEN_FDS >= 1.
+        let std_listener = unsafe { std::os::unix::net::UnixListener::from_raw_fd(3) };
+        std_listener.set_nonblocking(true)?;
+        return Ok(Some(std_listener));
+    }
+    Ok(None)
 }
 
 // === `nix show-config` ===

@@ -387,6 +387,7 @@ pub fn run_nix_store(args: &[String]) -> io::Result<()> {
             }
             "--print-live" => query_kind = "gc-live".into(),
             "--print-dead" => query_kind = "gc-dead".into(),
+            "--print-roots" => query_kind = "gc-roots".into(),
             "--check" => check = true,
             "--check-contents" => check_contents = true,
             "--dry-run" => dry_run = true,
@@ -708,6 +709,12 @@ pub fn run_nix_store(args: &[String]) -> io::Result<()> {
             }
         },
         "gc" => {
+            if query_kind == "gc-roots" {
+                for (link, sp) in rt.local_store.find_roots()? {
+                    println!("{} -> {}", link.display(), sp.to_absolute_path());
+                }
+                return Ok(());
+            }
             let action = match query_kind.as_str() {
                 "gc-live" => GcAction::ReturnLive,
                 "gc-dead" => GcAction::ReturnDead,

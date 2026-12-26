@@ -674,7 +674,7 @@ pub fn try_parse_common_flag(
             *idx += 1;
             Ok(true)
         }
-        "--no-write-lock-file" => {
+        "--no-write-lock-file" | "--no-update-lock-file" => {
             opts.no_write_lock_file = true;
             *idx += 1;
             Ok(true)
@@ -688,9 +688,27 @@ pub fn try_parse_common_flag(
             }
             Ok(true)
         }
-        // Silently accept common cosmetic flags so drop-in scripts never break
+        "--extra-substituters" => {
+            *idx += 1;
+            if let Some(v) = args.get(*idx) {
+                opts.options.push(("extra-substituters".into(), v.clone()));
+                *idx += 1;
+            }
+            Ok(true)
+        }
+        "--extra-trusted-public-keys" => {
+            *idx += 1;
+            if let Some(v) = args.get(*idx) {
+                opts.options
+                    .push(("extra-trusted-public-keys".into(), v.clone()));
+                *idx += 1;
+            }
+            Ok(true)
+        }
+        // Silently accept common cosmetic / compatibility flags so drop-in scripts never break
         "-v" | "--verbose" | "-Q" | "--quiet" | "--no-warn-dirty" | "--fallback"
-        | "--keep-going" | "--refresh" | "--offline" => {
+        | "--keep-going" | "--refresh" | "--offline" | "--accept-flake-config"
+        | "--no-eval-cache" | "--recreate-lock-file" => {
             *idx += 1;
             Ok(true)
         }
@@ -703,6 +721,18 @@ pub fn try_parse_common_flag(
             if let Some(rest) = arg.strip_prefix("--extra-experimental-features=") {
                 opts.options
                     .push(("extra-experimental-features".into(), rest.to_string()));
+                *idx += 1;
+                return Ok(true);
+            }
+            if let Some(rest) = arg.strip_prefix("--extra-substituters=") {
+                opts.options
+                    .push(("extra-substituters".into(), rest.to_string()));
+                *idx += 1;
+                return Ok(true);
+            }
+            if let Some(rest) = arg.strip_prefix("--extra-trusted-public-keys=") {
+                opts.options
+                    .push(("extra-trusted-public-keys".into(), rest.to_string()));
                 *idx += 1;
                 return Ok(true);
             }
