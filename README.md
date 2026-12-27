@@ -5,12 +5,12 @@
 **RNIX** は、C++ 製 Nix / NixOS ビルドシステムを **100% 互換** を目標に Rust で全面再実装したプロジェクトです。  
 Rust 製 Nix 実装である **Snix**（commit `995d39be5d902a49b74d8cf3cbac4354df4c516e`）をベースとし、上流 Snix で不足・未実装だった以下の要素を体系的に補完・修正しています。
 
-- **評価器の完全互換化**: RFC 148 パイプ演算子（`|>` / `<|`）、`rec { __overrides = ...; }`、Nix 2.x 組み込み関数群、`builtins.nixPath`、`scopedImport`、循環表示 `«repeated»` 等を網羅。
-- **Nix Flakes v7 エンジン**: `flake.lock` v7 読み書き、推移的 `follows`、Flake レジストリ、`--override-input` / `--update-input`、installable（`flake#attr^outputs`）、Git / 署名付きバイナリキャッシュフェッチャをネイティブ実装。
+- **評価器の完全互換化**: RFC 148 パイプ演算子（`|>` / `<|`）、`rec { __overrides = ...; }`、Nix 2.x 組み込み関数群、`builtins.nixPath`、`scopedImport`、循環表示 `«repeated»`、`//`・`removeAttrs`・`intersectAttrs` での属性位置（`unsafeGetAttrPos`）保持、文字列パス正規化による C++ Nix との `.drvPath` 1:1 一致等を網羅。
+- **Nix Flakes v7 エンジン**: `flake.lock` v7 読み書き、推移的 sub-flake ロックと到達不能ノード GC、推移的 `follows`、Flake レジストリ、`--override-input` / `--update-input`、installable（`flake#attr^outputs`）、ストア高速パス＋直接ディスク参照（Zero-RAM 読み込み）、Git / 複数 substituter トポロジカルクロージャ・署名付きバイナリキャッシュフェッチャをネイティブ実装。
 - **ポータブルな Linux サンドボックスビルダー & スケジューラ**: `bubblewrap`（0.9+ / 非特権コンテナ対応・FUSE 不要）による実ビルド実行、FOD ハッシュ検証、`outputChecks`、`passAsFile`、`--check` 決定性検証、組み込みビルダー（`builtin:fetchurl`, `builtin:unpack-channel`, `builtin:buildenv`）を搭載。
-- **C++ Nix 1:1 互換ローカルストア & SQLite DB**: `/nix/var/nix/db/db.sqlite`（スキーマ v10）、フル `nix.conf` パーサ、プロファイル世代管理・ロールバック、ハードリンク最適化、マーク＆スイープ GC、NAR 整合性検証を実装。
-- **Nix Daemon プロトコル 1.37**: 上流のワイヤープロトコル不整合を修正し、Unix ドメインソケットおよび `--stdio` で全主要ワーカプロトコル操作を処理。
-- **15 種のドロップイン CLI + `nixos-rebuild`**: 単一マルチコールバイナリ `rnix` から `nix`, `nix-build`, `nix-instantiate`, `nix-store`, `nix-daemon`, `nixos-rebuild`, `nixos-option`, `nixos-version` 等をそのまま置換利用可能。
+- **C++ Nix 1:1 互換ローカルストア & SQLite DB**: `/nix/var/nix/db/db.sqlite`（スキーマ v10）、フル `nix.conf` パーサ、プロファイル世代管理・ロールバック、ハードリンク最適化、マーク＆スイープ GC、NAR 整合性検証、root 実行時 `ro` `/nix/store` のプライベートマウント名前空間再マウントを実装。
+- **Nix Daemon プロトコル 1.37（サーバー＋クライアント両対応）**: 上流のワイヤープロトコル不整合（`QueryPathFromHashPart` Op 29・`NarHash`/`Outputs`・生ファイル/`CAHash::Flat` 送受信）を修正し、Unix ドメインソケット／`--stdio` 待受および非特権ユーザー向け `DaemonClient` / `DaemonPathInfoService` を実装。
+- **15 種のドロップイン CLI + `nixos-rebuild`**: 単一マルチコールバイナリ `rnix` から `nix`, `nix-build`, `nix-instantiate`, `nix-store`, `nix-daemon`, `nixos-rebuild`（`--store-path`・終了コード伝播対応）, `nixos-option`, `nixos-version` 等をそのまま置換利用可能（`nix-build '{}'` 等の `getDerivations` 互換を含む）。
 
 ---
 
@@ -18,12 +18,12 @@ Rust 製 Nix 実装である **Snix**（commit `995d39be5d902a49b74d8cf3cbac4354
 
 | レイヤー | クレート | 主な機能・互換性強化点 |
 | :--- | :--- | :--- |
-| **Nix 評価器** | `snix/eval` | 厳格／遅延評価、RFC 148 パイプ演算子（`\|>`, `<\|`）、`rec { __overrides = ...; }`、`builtins.nixPath`、`scopedImport`、`fromTOML` 日時対応、遅延 `replaceStrings`、`genericClosure` キー比較、循環参照 `«repeated»`、Nix 2.x 組み込み関数（`convertHash`, `warn`, `traceVerbose`, `break`, `findFile`, `addDrvOutputDependencies`, `outputOf`, `nixVersion = "2.28.0-rnix"`）、Flake 用ライブ VM コンパイル（`VMRequest::CompileExpr`） |
-| **フェッチャ & Flakes v7** | `snix/glue`, `snix/build-glue` | Flakes v7 エンジン（`flake.lock` v7、`follows` 解決、レジストリ、`flake#attr^outputs`）、`builtins.{fetchGit, fetchMercurial, parseFlakeRef, flakeRefToString, fetchTree, fetchClosure, getFlake}`、`/__corepkgs__/*.nix` 仮想ファイル、Ed25519 署名検証、コンポーネント走査型シンボリックリンク解決 |
+| **Nix 評価器** | `snix/eval` | 厳格／遅延評価、RFC 148 パイプ演算子（`\|>`, `<\|`）、`rec { __overrides = ...; }`、`builtins.nixPath`、`scopedImport`、`fromTOML` 日時対応、遅延 `replaceStrings`、`genericClosure` キー比較、循環参照 `«repeated»`、`//`/`removeAttrs`/`intersectAttrs` での属性位置保持（`unsafeGetAttrPos`）、文字列パス正規化、Nix 2.x 組み込み関数（`NixVersion = "2.28.0-rnix"` 等）、Flake 用ライブ VM コンパイル（`VMRequest::CompileExpr`） |
+| **フェッチャ & Flakes v7** | `snix/glue`, `snix/build-glue` | Flakes v7 エンジン（`flake.lock` v7・再帰的サブフレームロック＆不要ノード GC・推移的 `follows`）、`builtins.{fetchGit, fetchMercurial, parseFlakeRef, flakeRefToString, fetchTree, fetchClosure, getFlake}`、`/__corepkgs__/*.nix`、Ed25519 署名検証、ストア高速パス＋直接ディスク `StdIO` 参照、複数 substituter トポロジカル取得 |
 | **ビルドスケジューラ & サンドボックス** | `snix/build`, `snix/build-glue` | `LocalBwrapBuildService`（`bwrap 0.9+` / 非特権コンテナ対応・FUSE 不要）、FOD flat/recursive ハッシュ検証（MD5/SHA1/SHA256/SHA512）、`outputChecks`（`allowedReferences`, `disallowedReferences`, `allowedRequisites`, `disallowedRequisites`, `maxSize`, `maxClosureSize`）、`passAsFile`、`impureEnvVars`、`--check` 決定性検証、バイナリキャッシュ置換、ネイティブ組み込みビルダー（`builtin:fetchurl`, `builtin:unpack-channel`, `builtin:buildenv`） |
-| **ローカルストア & SQLite DB** | `snix/local-store` (`rnix-local-store`) | C++ Nix スキーマ v10 互換 `db.sqlite`（`ValidPaths`, `Refs`, `DerivationOutputs`, `Realisations`）、フル `nix.conf` パーサ（`include` / `!include`, `extra-*`, `NIX_CONFIG`, `--option`）、プロファイル世代作成・切替・ロールバック・削除、ハードリンク最適化（`optimise`）、GC ルート（`gcroots/auto`）、GC、NAR 整合性検証 |
-| **Nix Daemon (Protocol 1.37)** | `snix/nix-compat`, `snix/nix-daemon` | プロトコル 1.37 全主要操作（`BuildPaths`, `BuildPathsWithResults`, `BuildDerivation`, `QueryMissing`, `QueryDerivationOutputMap`, `AddToStore`, `AddTextToStore`, `CollectGarbage`, `OptimiseStore`, `VerifyStore`, `AddSignatures`, `AddPermRoot`, `RegisterDrvOutput`, `QueryRealisation` 等）、Unix ソケット & `--stdio` 待受、上流 `NarHash`/`Outputs` ワイヤー形式修正 |
-| **マルチコール CLI & NixOS** | `snix/cli/rnix` (`rnix`) | `argv[0]` 自動振り分けおよび `rnix <applet>` による 15 コマンド統合バイナリ：`nix`, `nix-build`, `nix-instantiate`, `nix-store`, `nix-hash`, `nix-env`, `nix-shell`, `nix-prefetch-url`, `nix-copy-closure`, `nix-collect-garbage`, `nix-channel`, `nix-daemon`, `nixos-rebuild`, `nixos-option`, `nixos-version` |
+| **ローカルストア & SQLite DB** | `snix/local-store` (`rnix-local-store`) | C++ Nix スキーマ v10 互換 `db.sqlite`（`ValidPaths`, `Refs`, `DerivationOutputs`, `Realisations`）、フル `nix.conf` パーサ、プロファイル世代管理・ハードリンク最適化・GC ルート・NAR 整合性検証、root 時 `ro` `/nix/store` のプライベートマウント名前空間再マウント |
+| **Nix Daemon (Protocol 1.37)** | `snix/nix-compat`, `snix/nix-daemon` | プロトコル 1.37 全主要操作（`BuildPaths`, `BuildPathsWithResults`, `BuildDerivation`, `QueryMissing`, `QueryDerivationOutputMap`, `QueryPathFromHashPart`, `QueryValidPaths`, `AddToStore`, `AddTextToStore`, `CollectGarbage`, `OptimiseStore`, `VerifyStore`, `AddSignatures`, `AddPermRoot`, `RegisterDrvOutput`, `QueryRealisation` 等）、Unix ソケット & `--stdio` 待受、C++ Nix 2.35+ 互換ワイヤー整合 |
+| **マルチコール CLI & NixOS** | `snix/cli/rnix` (`rnix`) | `argv[0]` 自動振り分け＋15 コマンド統合バイナリ、`DaemonClient`/`DaemonPathInfoService` による非特権ソケット経由ビルド、`nix-build '{}'` 等 `getDerivations` 互換、`nixos-rebuild --store-path`・終了コード伝播、`--no-net` |
 
 ---
 
