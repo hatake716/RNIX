@@ -15,7 +15,9 @@ use std::sync::Arc;
 
 use futures::stream::{self, BoxStream, StreamExt};
 use nix_compat::store_path::StorePath;
-use parking_lot::RwLock;
+use std::num::NonZeroUsize;
+use lru::LruCache;
+use parking_lot::{Mutex, RwLock};
 use snix_castore::{Node, blob_engine::BlobEngine, directoryservice::DirectoryService};
 use snix_store::nar::NarCalculationService;
 use snix_store::path_info::{DiskTransferMode, PathInfo, PathMetadata};
@@ -25,7 +27,8 @@ use tonic::async_trait;
 use crate::db::{DbPathRecord, NixDb};
 use crate::materializer::{commit_path_to_store, materialize_node_to_disk};
 
-const MAX_NODE_CACHE_ENTRIES: usize = 128;
+const MAX_NODE_CACHE_ENTRIES: usize = 256;
+const MAX_META_CACHE_ENTRIES: usize = 32_768;
 
 fn normalize_deriver_path(deriver: Option<&StorePath>) -> Option<StorePath> {
     deriver.map(|d| {
@@ -67,8 +70,10 @@ pub struct LocalNixStore {
     pub blob_engine: Arc<dyn BlobEngine>,
     pub directory_service: Arc<dyn DirectoryService>,
     pub nar_calculation_service: Arc<dyn NarCalculationService>,
-    /// In-memory cache of castore root nodes keyed by store path digest.
-    node_cache: RwLock<std::collections::HashMap<[u8; 20], Node>>,
+    /// Bounded LRU cache of castore root nodes keyed by store path digest.
+    node_cache: Mutex<LruCache<[u8; 20], Node>>,
+    /// Bounded LRU cache of lightweight path metadata keyed by store path digest.
+    pub(crate) meta_cache: Mutex<LruCache<[u8; 20], PathMetadata>>,
     /// Per-session temporary GC roots.
     pub(crate) temp_roots: RwLock<BTreeSet<StorePath>>,
 }
@@ -108,7 +113,12 @@ impl LocalNixStore {
             blob_engine,
             directory_service,
             nar_calculation_service,
-            node_cache: RwLock::new(std::collections::HashMap::new()),
+            node_cache: Mutex::new(LruCache::new(
+                NonZeroUsize::new(MAX_NODE_CACHE_ENTRIES).unwrap(),
+            )),
+            meta_cache: Mutex::new(LruCache::new(
+                NonZeroUsize::new(MAX_META_CACHE_ENTRIES).unwrap(),
+            )),
             temp_roots: RwLock::new(BTreeSet::new()),
         })
     }
@@ -144,7 +154,7 @@ impl LocalNixStore {
 
     /// Ensure the castore `Node` for a registered `DbPathRecord` is available (re-ingesting from disk if needed).
     async fn load_or_ingest_node(&self, rec: &DbPathRecord) -> io::Result<Node> {
-        if let Some(node) = self.node_cache.read().get(rec.store_path.digest()).cloned() {
+        if let Some(node) = self.node_cache.lock().get(rec.store_path.digest()).cloned() {
             return Ok(node);
         }
 
@@ -169,11 +179,9 @@ impl LocalNixStore {
         .await
         .map_err(|e| io::Error::other(e.to_string()))?;
 
-        let mut cache = self.node_cache.write();
-        if cache.len() >= MAX_NODE_CACHE_ENTRIES {
-            cache.clear();
-        }
-        cache.insert(*rec.store_path.digest(), node.clone());
+        self.node_cache
+            .lock()
+            .put(*rec.store_path.digest(), node.clone());
         Ok(node)
     }
 
@@ -248,7 +256,105 @@ impl LocalNixStore {
                 },
                 outputs,
             )?;
+        self.meta_cache
+            .lock()
+            .put(*drv_path.digest(), meta.clone());
         Ok(meta)
+    }
+
+    /// Write and register multiple `.drv` files in a single SQLite transaction.
+    pub async fn write_derivations_batch(
+        &self,
+        items: &[(
+            StorePath,
+            Vec<u8>,
+            Vec<StorePath>,
+            std::collections::BTreeMap<String, StorePath>,
+        )],
+    ) -> io::Result<Vec<PathMetadata>> {
+        if items.is_empty() {
+            return Ok(Vec::new());
+        }
+        let store_dir = self.store_dir.clone();
+        let pid = std::process::id();
+        let base_nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+
+        let mut db_items = Vec::with_capacity(items.len());
+        let mut metas = Vec::with_capacity(items.len());
+        let mut any_created_dir = false;
+
+        for (idx, (drv_path, aterm_bytes, input_drvs_and_srcs, outputs)) in items.iter().enumerate()
+        {
+            let mut nar_hasher = NarSliceHasher {
+                digester: nix_compat::nixhash::Sha256Digester::new(),
+                len: 0,
+            };
+            {
+                let nar_node = nix_compat::nar::writer::open(&mut nar_hasher)?;
+                let mut cursor = io::BufReader::new(aterm_bytes.as_slice());
+                nar_node.file(false, aterm_bytes.len() as u64, &mut cursor)?;
+            }
+            let nar_sha256: [u8; 32] = nar_hasher.digester.finalize().into();
+            let nar_size = nar_hasher.len;
+
+            let mut references = input_drvs_and_srcs.clone();
+            references.sort();
+            references.dedup();
+
+            let dest = store_dir.join(drv_path.to_string());
+            if dest.symlink_metadata().is_err() {
+                if !any_created_dir {
+                    std::fs::create_dir_all(&store_dir)?;
+                    any_created_dir = true;
+                }
+                let tmp_path = store_dir.join(format!(
+                    ".{}.rnix-drv-tmp-{}-{}-{}",
+                    drv_path, pid, base_nanos, idx
+                ));
+                if let Err(e) = std::fs::write(&tmp_path, aterm_bytes) {
+                    let _ = std::fs::remove_file(&tmp_path);
+                    return Err(e);
+                }
+                commit_path_to_store(&tmp_path, &dest, DiskTransferMode::Move)?;
+            }
+
+            let meta = PathMetadata {
+                store_path: drv_path.clone(),
+                references: references.clone(),
+                nar_size,
+                nar_sha256,
+                signatures: vec![],
+                deriver: None,
+                ca: None,
+            };
+            metas.push(meta);
+            db_items.push((
+                DbPathRecord {
+                    store_path: drv_path.clone(),
+                    nar_sha256,
+                    nar_size,
+                    registration_time: 0,
+                    deriver: None,
+                    ultimate: true,
+                    signatures: vec![],
+                    ca: None,
+                    references,
+                },
+                outputs.clone(),
+            ));
+        }
+
+        self.db.register_valid_paths_with_outputs_batch(&db_items)?;
+        {
+            let mut cache = self.meta_cache.lock();
+            for meta in &metas {
+                cache.put(*meta.store_path.digest(), meta.clone());
+            }
+        }
+        Ok(metas)
     }
 
     /// Batch-check which paths in `paths` are registered in SQLite and present on disk.
@@ -377,6 +483,133 @@ pub fn ensure_store_writable_if_root(store_dir: &Path) -> io::Result<bool> {
     }
 }
 
+/// Copy the transitive closure of `roots` directly from `src_store_dir`/`src_state_dir` into
+/// `dest_store_dir`/`dest_state_dir` using 64 KiB streaming disk copies and a single batched
+/// SQLite metadata transaction (zero in-memory castore blob ingestion).
+pub fn copy_closure_between_stores(
+    src_store_dir: &Path,
+    src_state_dir: &Path,
+    dest_store_dir: &Path,
+    dest_state_dir: &Path,
+    roots: &[StorePath],
+) -> io::Result<usize> {
+    if roots.is_empty() {
+        return Ok(0);
+    }
+    let same_store = match (
+        std::fs::canonicalize(src_store_dir),
+        std::fs::canonicalize(dest_store_dir),
+    ) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => src_store_dir == dest_store_dir,
+    };
+    if same_store {
+        return Ok(0);
+    }
+
+    for dir in [
+        dest_store_dir.to_path_buf(),
+        dest_state_dir.to_path_buf(),
+        dest_state_dir.join("gcroots/auto"),
+        dest_state_dir.join("profiles"),
+        dest_state_dir.join("db"),
+    ] {
+        std::fs::create_dir_all(&dir)?;
+    }
+
+    let src_db = NixDb::open(&src_state_dir.join("db"))?;
+    let dest_db = NixDb::open(&dest_state_dir.join("db"))?;
+
+    for root in roots {
+        if src_db.query_path_info(root)?.is_none()
+            || src_store_dir.join(root.to_string()).symlink_metadata().is_err()
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!(
+                    "store path '{}' is not valid in source store '{}'",
+                    root.to_absolute_path(),
+                    src_store_dir.display()
+                ),
+            ));
+        }
+    }
+
+    let closure = src_db.query_requisites(roots)?;
+    let all_vec: Vec<StorePath> = closure.iter().cloned().collect();
+    let dest_valid = dest_db.query_valid_paths_set(&all_vec)?;
+    let missing_set: BTreeSet<StorePath> = all_vec
+        .into_iter()
+        .filter(|sp| {
+            !(dest_valid.contains(sp)
+                && dest_store_dir.join(sp.to_string()).symlink_metadata().is_ok())
+        })
+        .collect();
+    if missing_set.is_empty() {
+        return Ok(0);
+    }
+
+    let mut records_map: std::collections::HashMap<StorePath, DbPathRecord> =
+        std::collections::HashMap::with_capacity(missing_set.len());
+    for sp in &missing_set {
+        let rec = src_db.query_path_info(sp)?.ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                format!(
+                    "closure member '{}' is missing metadata in source store '{}'",
+                    sp.to_absolute_path(),
+                    src_store_dir.display()
+                ),
+            )
+        })?;
+        records_map.insert(sp.clone(), rec);
+    }
+
+    let mut ordered = Vec::with_capacity(missing_set.len());
+    let mut visited = BTreeSet::new();
+    fn visit(
+        sp: &StorePath,
+        missing_set: &BTreeSet<StorePath>,
+        records_map: &std::collections::HashMap<StorePath, DbPathRecord>,
+        visited: &mut BTreeSet<StorePath>,
+        ordered: &mut Vec<StorePath>,
+    ) {
+        if !visited.insert(sp.clone()) {
+            return;
+        }
+        if let Some(rec) = records_map.get(sp) {
+            for r in &rec.references {
+                if r != sp && missing_set.contains(r) {
+                    visit(r, missing_set, records_map, visited, ordered);
+                }
+            }
+        }
+        ordered.push(sp.clone());
+    }
+    for sp in &missing_set {
+        visit(sp, &missing_set, &records_map, &mut visited, &mut ordered);
+    }
+
+    let mut copied_records = Vec::with_capacity(ordered.len());
+    for sp in ordered {
+        let src_path = src_store_dir.join(sp.to_string());
+        if src_path.symlink_metadata().is_err() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("source store path missing on disk at '{}'", src_path.display()),
+            ));
+        }
+        let dest_path = dest_store_dir.join(sp.to_string());
+        commit_path_to_store(&src_path, &dest_path, DiskTransferMode::Copy)?;
+        if let Some(rec) = records_map.remove(&sp) {
+            copied_records.push(rec);
+        }
+    }
+
+    dest_db.register_valid_paths_batch(&copied_records)?;
+    Ok(copied_records.len())
+}
+
 #[async_trait]
 impl PathInfoService for LocalNixStore {
     async fn get(&self, digest: [u8; 20]) -> Result<Option<PathInfo>, PathInfoError> {
@@ -397,13 +630,20 @@ impl PathInfoService for LocalNixStore {
     }
 
     async fn get_metadata(&self, digest: [u8; 20]) -> Result<Option<PathMetadata>, PathInfoError> {
+        if let Some(cached) = self.meta_cache.lock().get(&digest).cloned() {
+            if self.real_path(&cached.store_path).symlink_metadata().is_ok() {
+                return Ok(Some(cached));
+            }
+            self.meta_cache.lock().pop(&digest);
+            return Ok(None);
+        }
         let Some(rec) = self.db.query_path_from_hash_part(&digest)? else {
             return Ok(None);
         };
         if self.real_path(&rec.store_path).symlink_metadata().is_err() {
             return Ok(None);
         }
-        Ok(Some(PathMetadata {
+        let meta = PathMetadata {
             store_path: rec.store_path,
             references: rec.references,
             nar_size: rec.nar_size,
@@ -411,7 +651,9 @@ impl PathInfoService for LocalNixStore {
             signatures: rec.signatures,
             deriver: rec.deriver,
             ca: rec.ca,
-        }))
+        };
+        self.meta_cache.lock().put(digest, meta.clone());
+        Ok(Some(meta))
     }
 
     fn local_store_dir(&self) -> Option<PathBuf> {
@@ -436,12 +678,18 @@ impl PathInfoService for LocalNixStore {
             nar_sha256: metadata.nar_sha256,
             nar_size: metadata.nar_size,
             registration_time: 0,
-            deriver: normalized_deriver,
+            deriver: normalized_deriver.clone(),
             ultimate: true,
             signatures: metadata.signatures.clone(),
             ca: metadata.ca.clone(),
             references: metadata.references.clone(),
         })?;
+
+        let mut cached = metadata.clone();
+        cached.deriver = normalized_deriver;
+        self.meta_cache
+            .lock()
+            .put(*cached.store_path.digest(), cached);
 
         Ok(Some(metadata))
     }
@@ -463,13 +711,9 @@ impl PathInfoService for LocalNixStore {
         )
         .await?;
 
-        {
-            let mut cache = self.node_cache.write();
-            if cache.len() >= MAX_NODE_CACHE_ENTRIES {
-                cache.clear();
-            }
-            cache.insert(*path_info.store_path.digest(), path_info.node.clone());
-        }
+        self.node_cache
+            .lock()
+            .put(*path_info.store_path.digest(), path_info.node.clone());
 
         let normalized_deriver = normalize_deriver_path(path_info.deriver.as_ref());
 
@@ -478,12 +722,18 @@ impl PathInfoService for LocalNixStore {
             nar_sha256: path_info.nar_sha256,
             nar_size: path_info.nar_size,
             registration_time: 0,
-            deriver: normalized_deriver,
+            deriver: normalized_deriver.clone(),
             ultimate: true,
             signatures: path_info.signatures.clone(),
             ca: path_info.ca.clone(),
             references: path_info.references.clone(),
         })?;
+
+        let mut meta = path_info.metadata();
+        meta.deriver = normalized_deriver;
+        self.meta_cache
+            .lock()
+            .put(*meta.store_path.digest(), meta);
 
         Ok(path_info)
     }
@@ -614,5 +864,111 @@ mod tests {
         assert!(!store.real_path(&sp2).exists());
         assert!(store.has(*sp1.digest()).await.unwrap());
         assert!(!store.has(*sp2.digest()).await.unwrap());
+    }
+
+    #[test]
+    fn test_copy_closure_between_stores_zero_ram_and_cyclic_refs() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let src_root = tempfile::tempdir().unwrap();
+        let dest_root = tempfile::tempdir().unwrap();
+
+        let src_store_dir = src_root.path().join("nix/store");
+        let src_state_dir = src_root.path().join("nix/var/nix");
+        let dest_store_dir = dest_root.path().join("nix/store");
+        let dest_state_dir = dest_root.path().join("nix/var/nix");
+        std::fs::create_dir_all(&src_store_dir).unwrap();
+        std::fs::create_dir_all(src_state_dir.join("db")).unwrap();
+
+        let src_db = NixDb::open(&src_state_dir.join("db")).unwrap();
+
+        let sp_dep = StorePath::from_bytes(b"10000000000000000000000000000001-dep").unwrap();
+        let sp_a = StorePath::from_bytes(b"20000000000000000000000000000002-cyc-a").unwrap();
+        let sp_b = StorePath::from_bytes(b"30000000000000000000000000000003-cyc-b").unwrap();
+
+        std::fs::write(src_store_dir.join(sp_dep.to_string()), b"dep-content").unwrap();
+        let dir_a = src_store_dir.join(sp_a.to_string());
+        std::fs::create_dir_all(dir_a.join("bin")).unwrap();
+        std::fs::write(dir_a.join("bin/tool"), b"#!/bin/sh\necho a\n").unwrap();
+        std::fs::set_permissions(dir_a.join("bin/tool"), std::fs::Permissions::from_mode(0o755))
+            .unwrap();
+        std::os::unix::fs::symlink(sp_dep.to_absolute_path(), dir_a.join("dep-link")).unwrap();
+        std::fs::write(src_store_dir.join(sp_b.to_string()), b"b-content").unwrap();
+
+        src_db
+            .register_valid_paths_batch(&[
+                DbPathRecord {
+                    store_path: sp_dep.clone(),
+                    nar_sha256: [1u8; 32],
+                    nar_size: 16,
+                    registration_time: 1700000000,
+                    deriver: None,
+                    ultimate: true,
+                    signatures: vec![],
+                    ca: None,
+                    references: vec![],
+                },
+                DbPathRecord {
+                    store_path: sp_a.clone(),
+                    nar_sha256: [2u8; 32],
+                    nar_size: 64,
+                    registration_time: 1700000001,
+                    deriver: None,
+                    ultimate: true,
+                    signatures: vec![],
+                    ca: None,
+                    references: vec![sp_dep.clone(), sp_b.clone()],
+                },
+                DbPathRecord {
+                    store_path: sp_b.clone(),
+                    nar_sha256: [3u8; 32],
+                    nar_size: 32,
+                    registration_time: 1700000002,
+                    deriver: None,
+                    ultimate: true,
+                    signatures: vec![],
+                    ca: None,
+                    references: vec![sp_a.clone()],
+                },
+            ])
+            .unwrap();
+
+        let copied = copy_closure_between_stores(
+            &src_store_dir,
+            &src_state_dir,
+            &dest_store_dir,
+            &dest_state_dir,
+            std::slice::from_ref(&sp_b),
+        )
+        .unwrap();
+        assert_eq!(copied, 3);
+
+        // Second run should be an idempotent no-op
+        let copied_again = copy_closure_between_stores(
+            &src_store_dir,
+            &src_state_dir,
+            &dest_store_dir,
+            &dest_state_dir,
+            std::slice::from_ref(&sp_b),
+        )
+        .unwrap();
+        assert_eq!(copied_again, 0);
+
+        // Verify materialized files, canonical permissions, and SQLite Refs
+        let dest_dep_meta = std::fs::metadata(dest_store_dir.join(sp_dep.to_string())).unwrap();
+        assert_eq!(dest_dep_meta.permissions().mode() & 0o777, 0o444);
+        let dest_tool_meta =
+            std::fs::metadata(dest_store_dir.join(sp_a.to_string()).join("bin/tool")).unwrap();
+        assert_eq!(dest_tool_meta.permissions().mode() & 0o777, 0o555);
+        assert!(dest_store_dir.join(sp_a.to_string()).join("dep-link").symlink_metadata().unwrap().file_type().is_symlink());
+
+        let dest_db = NixDb::open(&dest_state_dir.join("db")).unwrap();
+        let reqs = dest_db.query_requisites(std::slice::from_ref(&sp_b)).unwrap();
+        assert_eq!(reqs.len(), 3);
+        assert!(reqs.contains(&sp_dep) && reqs.contains(&sp_a) && reqs.contains(&sp_b));
+        assert_eq!(
+            dest_db.query_path_info(&sp_a).unwrap().unwrap().references,
+            vec![sp_dep, sp_b]
+        );
     }
 }
